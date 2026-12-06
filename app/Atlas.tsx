@@ -421,6 +421,69 @@ function unassignedLabel(lens: Lens | null): string {
   return lens?.algorithm === 'metadata' ? 'metadata unavailable' : 'unassigned';
 }
 
+function CrossLensPicker({ lenses, defaultSource, loadLabels, onPick }: {
+  lenses: Lens[];
+  defaultSource: string;
+  loadLabels: (id: string) => Promise<Int16Array>;
+  onPick: (selection: PaperSelection) => void;
+}) {
+  const [sourceId, setSourceId] = useState(defaultSource);
+  const source = lenses.find(lens => lens.id === sourceId);
+  const [loaded, setLoaded] = useState<{ id: string; labels: Int16Array } | null>(null);
+  const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!sourceId) return;
+    let current = true;
+    loadLabels(sourceId).then(labels => {
+      if (current) setLoaded({ id: sourceId, labels });
+    }).catch(() => {
+      if (current) setError('Could not load the source lens.');
+    });
+    return () => { current = false; };
+  }, [loadLabels, sourceId, attempt]);
+
+  const labels = loaded?.id === sourceId ? loaded.labels : null;
+  return (
+    <div className="lens-controls cross-lens-picker" id="cross-lens-picker">
+      <div>
+        <label htmlFor="cross-lens-source">Source lens</label>
+        <select id="cross-lens-source" value={sourceId} onChange={event => {
+          setSourceId(event.target.value);
+          setError('');
+        }}>
+          <option value="" disabled>Choose a lens…</option>
+          {lenses.map(lens => <option key={lens.id} value={lens.id}>{lens.optionLabel}</option>)}
+        </select>
+      </div>
+      {source && <div>
+        <label htmlFor="cross-lens-group">{source.algorithm === 'lda' ? 'Topic' : source.algorithm === 'metadata' ? 'Category' : 'Cluster'}</label>
+        <select id="cross-lens-group" value="" disabled={!labels} onChange={event => {
+          const id = Number(event.target.value);
+          const cluster = source.clusters.find(item => item.id === id);
+          if (!cluster || !labels) return;
+          const indices = new Set<number>();
+          const sample: number[] = [];
+          labels.forEach((group, index) => {
+            if (group !== id) return;
+            indices.add(index);
+            if (sample.length < 10) sample.push(index);
+          });
+          onPick({ sourceLensId: source.id, sourceClusterIds: [id], label: cluster.label,
+            indices, samples: { [id]: sample } });
+        }}>
+          <option value="" disabled>{labels || error ? `Choose a ${lensSingular(source)}…` : 'Loading…'}</option>
+          {source.clusters.slice().sort((a, b) => b.count - a.count).map(cluster =>
+            <option key={cluster.id} value={cluster.id}>{cluster.label} ({formatNumber(cluster.count)})</option>)}
+        </select>
+      </div>}
+      {error && <p role="alert" className="lens-message lens-error">{error}{' '}
+        <button onClick={() => { setError(''); setAttempt(n => n + 1); }}>Retry</button>
+      </p>}
+    </div>
+  );
+}
+
 function MethodContent({ lens }: { lens: Lens }) {
   const method = lens.method;
   const usesDisplaySpace = method.clusteringSpace === 'display2d';
@@ -585,8 +648,10 @@ export default function Atlas() {
   const [projectionLoading, setProjectionLoading] = useState(false);
   const [projectionError, setProjectionError] = useState('');
   const [camera3d, setCamera3d] = useState<Camera3D>(() => resetCamera3D());
-  const [activeClusters, setActiveClusters] = useState<number[]>([]);
   const [paperSelection, setPaperSelection] = useState<PaperSelection | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const pickerButton = useRef<HTMLButtonElement>(null);
+  const mobilePanelButton = useRef<HTMLButtonElement>(null);
   const [showNoise, setShowNoise] = useState(true);
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
@@ -696,7 +761,11 @@ export default function Atlas() {
     () => activeLens?.clusters.slice().sort((left, right) => right.count - left.count) ?? [],
     [activeLens],
   );
+  const activeClusters = useMemo(() => paperSelection?.sourceLensId === activeLensId
+    ? paperSelection.sourceClusterIds : [], [activeLensId, paperSelection]);
   const activeClusterSet = useMemo(() => new Set(activeClusters), [activeClusters]);
+  const otherSource = paperSelection && paperSelection.sourceLensId !== activeLensId
+    ? lensCatalog?.lenses.find(lens => lens.id === paperSelection.sourceLensId) : null;
   const nearestLimit = neighbourMetadata?.neighborsPerPaper ?? 50;
   const parsedNearestCount = Number.parseInt(nearestCountInput, 10);
   const nearestCount = clamp(Number.isFinite(parsedNearestCount) ? parsedNearestCount : 1, 1, nearestLimit);
@@ -747,15 +816,13 @@ export default function Atlas() {
     const requestId = lensRequestRef.current + 1;
     lensRequestRef.current = requestId;
     setLensError('');
+    setPickerOpen(false);
     setLensLoadingId(lensId);
     try {
       const labels = await loadLensLabels(lensId);
       if (lensRequestRef.current !== requestId) return;
       setActiveLensId(lensId);
       setLabelState({ lensId, labels });
-      setActiveClusters(
-        paperSelection?.sourceLensId === lensId ? paperSelection.sourceClusterIds : [],
-      );
       setHoveredIndex(null);
       setShowNoise(true);
     } catch (error) {
@@ -765,7 +832,7 @@ export default function Atlas() {
     } finally {
       if (lensRequestRef.current === requestId) setLensLoadingId(null);
     }
-  }, [activeLensId, lensCatalog, lensLoadingId, loadLensLabels, paperSelection]);
+  }, [activeLensId, lensCatalog, lensLoadingId, loadLensLabels]);
 
   const loadProjection3d = useCallback(async (): Promise<Projection3D> => {
     if (projection3d) return projection3d;
@@ -1814,7 +1881,7 @@ export default function Atlas() {
   );
 
   const clearFocus = useCallback(() => {
-    setActiveClusters([]);
+    setPickerOpen(false);
     setPaperSelection(null);
     setSelectedIndex(null);
     setNearestActive(false);
@@ -1827,18 +1894,21 @@ export default function Atlas() {
     const handler = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (workspace !== 'map') return;
-      if (query) setQuery('');
+      if (pickerOpen) {
+        setPickerOpen(false);
+        pickerButton.current?.focus();
+      } else if (query) setQuery('');
       else clearFocus();
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [workspace, query, clearFocus]);
+  }, [workspace, query, pickerOpen, clearFocus]);
 
   const toggleCluster = useCallback((clusterId: number) => {
     const nextClusters = activeClusterSet.has(clusterId)
       ? activeClusters.filter((candidate) => candidate !== clusterId)
       : [...activeClusters, clusterId];
-    setActiveClusters(nextClusters);
+    setPickerOpen(false);
     if (activeLens && nextClusters.length) {
       const indices = new Set<number>();
       nextClusters.forEach((id) => pointGroups.get(id)?.forEach((index) => indices.add(index)));
@@ -1858,10 +1928,9 @@ export default function Atlas() {
     setSelectedIndex(null);
     setNearestActive(false);
     setNearestState(null);
-    if (nextClusters.length) setShowInspector(true);
     setShowInspector(nextClusters.length > 0);
     setRightSidebarCollapsed(false);
-  }, [activeClusterSet, activeClusters, activeLens, clusterById, frameClusters, pointGroups]);
+  }, [activeClusterSet, activeClusters, activeLens, clusterById, pointGroups]);
 
   const selectedPoint = selectedIndex === null ? null : mapData?.points[selectedIndex] ?? null;
   const selectedClusterId = selectedIndex === null ? null : currentLabels?.[selectedIndex] ?? selectedPoint?.[2] ?? -1;
@@ -1989,7 +2058,7 @@ export default function Atlas() {
             <button className={workspace === 'methodology' ? 'active' : ''} onClick={() => setWorkspace('methodology')}>Methodology</button>
           </nav>
           {workspace === 'map' && (
-            <button className="mobile-panel-button" onClick={() => setShowLegend(true)}>{lensPlural(activeLens)}</button>
+            <button ref={mobilePanelButton} className="mobile-panel-button" onClick={() => setShowLegend(true)}>{lensPlural(activeLens)}</button>
           )}
         </div>
       </header>
@@ -2006,6 +2075,7 @@ export default function Atlas() {
             <button
               className="sidebar-collapse-button"
               onClick={() => {
+                setPickerOpen(false);
                 if (window.matchMedia('(max-width: 980px)').matches) setShowLegend(false);
                 else setLeftSidebarCollapsed(true);
               }}
@@ -2049,8 +2119,38 @@ export default function Atlas() {
             {lensError && <p className="lens-message lens-error">{lensError}</p>}
           </div>
           <div className="panel-heading">
-            <h2>{lensPlural(activeLens)} <span>{activeLens?.clusterCount ?? '—'}</span></h2>{paperSelection && <button onClick={clearFocus}>Deselect</button>}
+            <h2>{lensPlural(activeLens)} <span>{activeLens?.clusterCount ?? '—'}</span></h2>
+            <button ref={pickerButton} className="cross-lens-toggle"
+              aria-expanded={pickerOpen} aria-controls={pickerOpen ? 'cross-lens-picker' : undefined}
+              disabled={!activeLens || !!lensLoadingId} onClick={() => setPickerOpen(!pickerOpen)}>
+              {pickerOpen ? 'Cancel' : 'Select from another lens…'}
+            </button>
           </div>
+          {pickerOpen && lensCatalog && <CrossLensPicker
+            lenses={lensCatalog.lenses.filter(lens => lens.id !== activeLensId)}
+            defaultSource={otherSource?.id ?? (activeLensId !== lensCatalog.defaultLens ? lensCatalog.defaultLens : '')}
+            loadLabels={loadLensLabels}
+            onPick={selection => {
+              setPaperSelection(selection);
+              setSelectedIndex(null);
+              setNearestActive(false);
+              setNearestState(null);
+              setShowLegend(false);
+              setShowInspector(false);
+              setRightSidebarCollapsed(false);
+              setPickerOpen(false);
+              if (window.matchMedia('(max-width: 980px)').matches) mobilePanelButton.current?.focus();
+              else pickerButton.current?.focus();
+            }}
+          />}
+          {otherSource && paperSelection && <div className="cross-lens-selection">
+            <span>{paperSelection.label}<small>{otherSource.optionLabel}</small></span>
+            <button aria-label="Clear cross-lens selection" onClick={() => {
+              clearFocus();
+              if (window.matchMedia('(max-width: 980px)').matches) mobilePanelButton.current?.focus();
+              else pickerButton.current?.focus();
+            }}>×</button>
+          </div>}
           <button
             className={`cluster-row all-clusters ${paperSelection === null ? 'active' : ''}`}
             onClick={clearFocus}
@@ -2264,7 +2364,8 @@ export default function Atlas() {
             >−</button>
             <button className="reset-control" onClick={() => frameClusters([])}>Reset view</button><button onClick={clearFocus} disabled={!paperSelection && selectedIndex === null && !nearestActive}>Deselect</button>
           </div>
-          <button className="mobile-inspector-button" onClick={() => setShowInspector(true)}>Details</button>
+          <button className={`mobile-inspector-button ${otherSource && !showInspector ? 'cross-lens-details' : ''}`}
+            onClick={() => { setRightSidebarCollapsed(false); setShowInspector(true); }}>Details</button>
         </div>
 
         <aside className={`paper-panel ${showInspector ? 'panel-open' : ''}`}>

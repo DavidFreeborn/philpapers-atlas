@@ -140,12 +140,10 @@ type View = { zoom: number; panX: number; panY: number };
 type DisplayMode = '2d' | '3d';
 type Workspace = 'map' | 'correlations' | 'methodology';
 
-type PaperSelection = {
-  indices: ReadonlySet<number>;
-  label: string;
-  sourceLensId: string;
-  sourceClusterIds: number[];
-  samples: Record<number, number[]>;
+type SelectedGroup = {
+  lens: Lens;
+  cluster: Cluster;
+  indices: number[];
 };
 
 type Projection3DMetadata = {
@@ -421,67 +419,18 @@ function unassignedLabel(lens: Lens | null): string {
   return lens?.algorithm === 'metadata' ? 'metadata unavailable' : 'unassigned';
 }
 
-function CrossLensPicker({ lenses, defaultSource, loadLabels, onPick }: {
-  lenses: Lens[];
-  defaultSource: string;
-  loadLabels: (id: string) => Promise<Int16Array>;
-  onPick: (selection: PaperSelection) => void;
-}) {
-  const [sourceId, setSourceId] = useState(defaultSource);
-  const source = lenses.find(lens => lens.id === sourceId);
-  const [loaded, setLoaded] = useState<{ id: string; labels: Int16Array } | null>(null);
-  const [error, setError] = useState('');
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    if (!sourceId) return;
-    let current = true;
-    loadLabels(sourceId).then(labels => {
-      if (current) setLoaded({ id: sourceId, labels });
-    }).catch(() => {
-      if (current) setError('Could not load the source lens.');
-    });
-    return () => { current = false; };
-  }, [loadLabels, sourceId, attempt]);
-
-  const labels = loaded?.id === sourceId ? loaded.labels : null;
-  return (
-    <div className="lens-controls cross-lens-picker" id="cross-lens-picker">
-      <div>
-        <label htmlFor="cross-lens-source">Source lens</label>
-        <select id="cross-lens-source" value={sourceId} onChange={event => {
-          setSourceId(event.target.value);
-          setError('');
-        }}>
-          <option value="" disabled>Choose a lens…</option>
-          {lenses.map(lens => <option key={lens.id} value={lens.id}>{lens.optionLabel}</option>)}
-        </select>
-      </div>
-      {source && <div>
-        <label htmlFor="cross-lens-group">{source.algorithm === 'lda' ? 'Topic' : source.algorithm === 'metadata' ? 'Category' : 'Cluster'}</label>
-        <select id="cross-lens-group" value="" disabled={!labels} onChange={event => {
-          const id = Number(event.target.value);
-          const cluster = source.clusters.find(item => item.id === id);
-          if (!cluster || !labels) return;
-          const indices = new Set<number>();
-          const sample: number[] = [];
-          labels.forEach((group, index) => {
-            if (group !== id) return;
-            indices.add(index);
-            if (sample.length < 10) sample.push(index);
-          });
-          onPick({ sourceLensId: source.id, sourceClusterIds: [id], label: cluster.label,
-            indices, samples: { [id]: sample } });
-        }}>
-          <option value="" disabled>{labels || error ? `Choose a ${lensSingular(source)}…` : 'Loading…'}</option>
-          {source.clusters.slice().sort((a, b) => b.count - a.count).map(cluster =>
-            <option key={cluster.id} value={cluster.id}>{cluster.label} ({formatNumber(cluster.count)})</option>)}
-        </select>
-      </div>}
-      {error && <p role="alert" className="lens-message lens-error">{error}{' '}
-        <button onClick={() => { setError(''); setAttempt(n => n + 1); }}>Retry</button>
-      </p>}
-    </div>
-  );
+function LensOptions({ lenses }: { lenses: Lens[] }) {
+  const families = [
+    ['hdbscan', 'HDBSCAN lenses'], ['kmeans', 'K-means lenses'],
+    ['lda', 'LDA topic lenses'], ['metadata', 'Metadata lenses'],
+  ] as const;
+  return families.map(([algorithm, label]) => (
+    <optgroup key={algorithm} label={label}>
+      {lenses.filter(lens => lens.algorithm === algorithm).map(lens => (
+        <option key={lens.id} value={lens.id}>{lens.optionLabel}</option>
+      ))}
+    </optgroup>
+  ));
 }
 
 function MethodContent({ lens }: { lens: Lens }) {
@@ -648,10 +597,12 @@ export default function Atlas() {
   const [projectionLoading, setProjectionLoading] = useState(false);
   const [projectionError, setProjectionError] = useState('');
   const [camera3d, setCamera3d] = useState<Camera3D>(() => resetCamera3D());
-  const [paperSelection, setPaperSelection] = useState<PaperSelection | null>(null);
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const pickerButton = useRef<HTMLButtonElement>(null);
-  const mobilePanelButton = useRef<HTMLButtonElement>(null);
+  const [selectedGroups, setSelectedGroups] = useState<SelectedGroup[]>([]);
+  const [sourceId, setSourceId] = useState('');
+  const [sourceData, setSourceData] = useState<{
+    id: string; labels?: Int16Array; error?: string;
+  } | null>(null);
+  const [sourceAttempt, setSourceAttempt] = useState(0);
   const [showNoise, setShowNoise] = useState(true);
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
@@ -757,15 +708,25 @@ export default function Atlas() {
     activeLens?.clusters.forEach((cluster) => result.set(cluster.id, cluster));
     return result;
   }, [activeLens]);
+  const sourceLens = lensCatalog?.lenses.find(lens => lens.id === sourceId) ?? activeLens;
+  const sourceIsMap = sourceLens === activeLens;
+  const sourceLabels = sourceIsMap ? currentLabels
+    : sourceData?.id === sourceId ? sourceData.labels : null;
   const sortedClusters = useMemo(
-    () => activeLens?.clusters.slice().sort((left, right) => right.count - left.count) ?? [],
-    [activeLens],
+    () => sourceLens?.clusters.slice().sort((a, b) => b.count - a.count) ?? [], [sourceLens],
   );
-  const activeClusters = useMemo(() => paperSelection?.sourceLensId === activeLensId
-    ? paperSelection.sourceClusterIds : [], [activeLensId, paperSelection]);
-  const activeClusterSet = useMemo(() => new Set(activeClusters), [activeClusters]);
-  const otherSource = paperSelection && paperSelection.sourceLensId !== activeLensId
-    ? lensCatalog?.lenses.find(lens => lens.id === paperSelection.sourceLensId) : null;
+  const checkedClusters = new Set(selectedGroups.filter(g => g.lens === sourceLens).map(g => g.cluster.id));
+  const activeClusters = selectedGroups.filter(g => g.lens === activeLens).map(g => g.cluster.id);
+  const hasOtherGroups = activeClusters.length < selectedGroups.length;
+  const sourceCount = new Set(selectedGroups.map(g => g.lens.id)).size;
+  const paperSelection = useMemo(() => {
+    if (!selectedGroups.length) return null;
+    const indices = new Set<number>();
+    for (const group of selectedGroups) {
+      for (const index of group.indices) indices.add(index);
+    }
+    return indices;
+  }, [selectedGroups]);
   const nearestLimit = neighbourMetadata?.neighborsPerPaper ?? 50;
   const parsedNearestCount = Number.parseInt(nearestCountInput, 10);
   const nearestCount = clamp(Number.isFinite(parsedNearestCount) ? parsedNearestCount : 1, 1, nearestLimit);
@@ -809,6 +770,17 @@ export default function Atlas() {
     return request;
   }, [lensCatalog]);
 
+  useEffect(() => {
+    if (!sourceId || sourceIsMap) return;
+    let current = true;
+    loadLensLabels(sourceId).then(labels => {
+      if (current) setSourceData({ id: sourceId, labels });
+    }).catch((error: Error) => {
+      if (current) setSourceData({ id: sourceId, error: error.message });
+    });
+    return () => { current = false; };
+  }, [sourceId, sourceIsMap, sourceAttempt, loadLensLabels]);
+
   const changeLens = useCallback(async (lensId: string) => {
     if (!lensCatalog || lensId === activeLensId || lensLoadingId) return;
     const lens = lensCatalog.lenses.find((candidate) => candidate.id === lensId);
@@ -816,12 +788,12 @@ export default function Atlas() {
     const requestId = lensRequestRef.current + 1;
     lensRequestRef.current = requestId;
     setLensError('');
-    setPickerOpen(false);
     setLensLoadingId(lensId);
     try {
       const labels = await loadLensLabels(lensId);
       if (lensRequestRef.current !== requestId) return;
       setActiveLensId(lensId);
+      setSourceId(id => id === lensId ? '' : id);
       setLabelState({ lensId, labels });
       setHoveredIndex(null);
       setShowNoise(true);
@@ -1307,7 +1279,7 @@ export default function Atlas() {
         if (index >= 0 && index < highlights.length) highlights[index] = 2;
       });
     } else if (paperSelection) {
-      paperSelection.indices.forEach((index) => {
+      paperSelection.forEach((index) => {
         if (index >= 0 && index < highlights.length) highlights[index] = 1;
       });
     }
@@ -1493,7 +1465,7 @@ export default function Atlas() {
             const clusterId = currentLabels?.[index] ?? point[2];
             const highlighted = nearestActive
               ? nearestPaperSet.has(index)
-              : paperSelection?.indices.has(index) ?? false;
+              : paperSelection?.has(index) ?? false;
             if (clusterId < 0 && !showNoise && !highlighted) continue;
             if (hasPointHighlight && !highlighted) continue;
             const position = toScreen(point[0], point[1]);
@@ -1881,8 +1853,7 @@ export default function Atlas() {
   );
 
   const clearFocus = useCallback(() => {
-    setPickerOpen(false);
-    setPaperSelection(null);
+    setSelectedGroups([]);
     setSelectedIndex(null);
     setNearestActive(false);
     setNearestState(null);
@@ -1894,43 +1865,39 @@ export default function Atlas() {
     const handler = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (workspace !== 'map') return;
-      if (pickerOpen) {
-        setPickerOpen(false);
-        pickerButton.current?.focus();
-      } else if (query) setQuery('');
+      if (query) setQuery('');
       else clearFocus();
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [workspace, query, pickerOpen, clearFocus]);
+  }, [workspace, query, clearFocus]);
 
-  const toggleCluster = useCallback((clusterId: number) => {
-    const nextClusters = activeClusterSet.has(clusterId)
-      ? activeClusters.filter((candidate) => candidate !== clusterId)
-      : [...activeClusters, clusterId];
-    setPickerOpen(false);
-    if (activeLens && nextClusters.length) {
-      const indices = new Set<number>();
-      nextClusters.forEach((id) => pointGroups.get(id)?.forEach((index) => indices.add(index)));
-      const names = nextClusters
-        .map((id) => clusterById.get(id)?.label)
-        .filter((label): label is string => Boolean(label));
-      setPaperSelection({
-        indices,
-        label: names.length === 1 ? names[0] : `${names.length} ${lensPlural(activeLens).toLowerCase()}`,
-        sourceLensId: activeLens.id,
-        sourceClusterIds: nextClusters,
-        samples: Object.fromEntries(nextClusters.map(id=>[id,(pointGroups.get(id)??[]).slice(0,10)])),
-      });
-    } else {
-      setPaperSelection(null);
-    }
+  function toggleCluster(lens: Lens, cluster: Cluster, indices: number[]) {
+    setSelectedGroups(current => {
+      const remaining = current.filter(group => group.lens.id !== lens.id || group.cluster.id !== cluster.id);
+      return remaining.length < current.length ? remaining : [...current, { lens, cluster, indices }];
+    });
     setSelectedIndex(null);
     setNearestActive(false);
     setNearestState(null);
-    setShowInspector(nextClusters.length > 0);
+    const removingLast = selectedGroups.length === 1
+      && selectedGroups[0].lens === lens && selectedGroups[0].cluster.id === cluster.id;
+    setShowInspector(!removingLast && !window.matchMedia('(max-width: 980px)').matches);
     setRightSidebarCollapsed(false);
-  }, [activeClusterSet, activeClusters, activeLens, clusterById, pointGroups]);
+  }
+
+  function toggleSourceCluster(cluster: Cluster) {
+    if (!sourceLens || !sourceLabels) return;
+    const existing = selectedGroups.find(g => g.lens === sourceLens && g.cluster.id === cluster.id);
+    const indices = existing?.indices ?? (sourceIsMap ? pointGroups.get(cluster.id) : undefined);
+    if (indices) {
+      toggleCluster(sourceLens, cluster, indices);
+    } else {
+      const members: number[] = [];
+      sourceLabels.forEach((id, index) => { if (id === cluster.id) members.push(index); });
+      toggleCluster(sourceLens, cluster, members);
+    }
+  }
 
   const selectedPoint = selectedIndex === null ? null : mapData?.points[selectedIndex] ?? null;
   const selectedClusterId = selectedIndex === null ? null : currentLabels?.[selectedIndex] ?? selectedPoint?.[2] ?? -1;
@@ -1939,7 +1906,7 @@ export default function Atlas() {
     : activeClusters.length === 1
       ? clusterById.get(activeClusters[0])
       : null;
-  const activeClusterPaperCount = paperSelection?.indices.size ?? 0;
+  const activeClusterPaperCount = paperSelection?.size ?? 0;
   const selectedSearch = selectedIndex === null ? null : searchData?.[selectedIndex] ?? null;
   const selectedDetail = selectedIndex !== null && selectedSupplement?.index === selectedIndex
     ? selectedSupplement.row
@@ -1954,7 +1921,7 @@ export default function Atlas() {
   const selectionDistribution = useMemo(() => {
     if (!paperSelection || !currentLabels) return [];
     const counts = new Map<number, number>();
-    paperSelection.indices.forEach((index) => {
+    paperSelection.forEach((index) => {
       const label = currentLabels[index];
       counts.set(label, (counts.get(label) ?? 0) + 1);
     });
@@ -2058,7 +2025,7 @@ export default function Atlas() {
             <button className={workspace === 'methodology' ? 'active' : ''} onClick={() => setWorkspace('methodology')}>Methodology</button>
           </nav>
           {workspace === 'map' && (
-            <button ref={mobilePanelButton} className="mobile-panel-button" onClick={() => setShowLegend(true)}>{lensPlural(activeLens)}</button>
+            <button className="mobile-panel-button" onClick={() => setShowLegend(true)}>Groups</button>
           )}
         </div>
       </header>
@@ -2075,7 +2042,6 @@ export default function Atlas() {
             <button
               className="sidebar-collapse-button"
               onClick={() => {
-                setPickerOpen(false);
                 if (window.matchMedia('(max-width: 980px)').matches) setShowLegend(false);
                 else setLeftSidebarCollapsed(true);
               }}
@@ -2084,7 +2050,7 @@ export default function Atlas() {
           </div>
           <div className="lens-controls">
             <div className="lens-control-heading">
-              <label htmlFor="lens-select">Lens</label>
+              <label htmlFor="lens-select">Map colours</label>
             </div>
             <select
               id="lens-select"
@@ -2092,65 +2058,37 @@ export default function Atlas() {
               onChange={(event) => void changeLens(event.target.value)}
               disabled={!lensCatalog || lensLoadingId !== null}
             >
-              <optgroup label="HDBSCAN lenses">
-                {lensCatalog?.lenses.filter((lens) => lens.algorithm === 'hdbscan').map((lens) => (
-                  <option key={lens.id} value={lens.id}>
-                    {lens.preferred ? `${lens.optionLabel} (selected)` : lens.optionLabel}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="K-means lenses">
-                {lensCatalog?.lenses.filter((lens) => lens.algorithm === 'kmeans').map((lens) => (
-                  <option key={lens.id} value={lens.id}>{lens.optionLabel}</option>
-                ))}
-              </optgroup>
-              <optgroup label="LDA topic lenses">
-                {lensCatalog?.lenses.filter((lens) => lens.algorithm === 'lda').map((lens) => (
-                  <option key={lens.id} value={lens.id}>{lens.optionLabel}</option>
-                ))}
-              </optgroup>
-              <optgroup label="Metadata lenses">
-                {lensCatalog?.lenses.filter((lens) => lens.algorithm === 'metadata').map((lens) => (
-                  <option key={lens.id} value={lens.id}>{lens.optionLabel}</option>
-                ))}
-              </optgroup>
+              <LensOptions lenses={lensCatalog?.lenses ?? []} />
             </select>
             {lensLoadingId && <p className="lens-message">Loading lens…</p>}
             {lensError && <p className="lens-message lens-error">{lensError}</p>}
           </div>
-          <div className="panel-heading">
-            <h2>{lensPlural(activeLens)} <span>{activeLens?.clusterCount ?? '—'}</span></h2>
-            <button ref={pickerButton} className="cross-lens-toggle"
-              aria-expanded={pickerOpen} aria-controls={pickerOpen ? 'cross-lens-picker' : undefined}
-              disabled={!activeLens || !!lensLoadingId} onClick={() => setPickerOpen(!pickerOpen)}>
-              {pickerOpen ? 'Cancel' : 'Select from another lens…'}
-            </button>
+          <div className="lens-controls group-source">
+            <label htmlFor="group-source">Select groups from</label>
+            <select id="group-source" value={sourceIsMap ? '' : sourceId}
+              disabled={!activeLens} onChange={event => setSourceId(event.target.value)}>
+              <option value="">Map lens</option>
+              <LensOptions lenses={lensCatalog?.lenses.filter(lens => lens !== activeLens) ?? []} />
+            </select>
+            {!sourceIsMap && !sourceLabels && (sourceData?.id === sourceId && sourceData.error ? (
+              <p className="lens-message lens-error" role="alert">{sourceData.error}{' '}
+                <button onClick={() => { setSourceData(null); setSourceAttempt(n => n + 1); }}>Retry</button>
+              </p>
+            ) : <p className="lens-message" role="status">Loading groups…</p>)}
           </div>
-          {pickerOpen && lensCatalog && <CrossLensPicker
-            lenses={lensCatalog.lenses.filter(lens => lens.id !== activeLensId)}
-            defaultSource={otherSource?.id ?? (activeLensId !== lensCatalog.defaultLens ? lensCatalog.defaultLens : '')}
-            loadLabels={loadLensLabels}
-            onPick={selection => {
-              setPaperSelection(selection);
-              setSelectedIndex(null);
-              setNearestActive(false);
-              setNearestState(null);
-              setShowLegend(false);
-              setShowInspector(false);
-              setRightSidebarCollapsed(false);
-              setPickerOpen(false);
-              if (window.matchMedia('(max-width: 980px)').matches) mobilePanelButton.current?.focus();
-              else pickerButton.current?.focus();
-            }}
-          />}
-          {otherSource && paperSelection && <div className="cross-lens-selection">
-            <span>{paperSelection.label}<small>{otherSource.optionLabel}</small></span>
-            <button aria-label="Clear cross-lens selection" onClick={() => {
-              clearFocus();
-              if (window.matchMedia('(max-width: 980px)').matches) mobilePanelButton.current?.focus();
-              else pickerButton.current?.focus();
-            }}>×</button>
-          </div>}
+          <div className="panel-heading">
+            <h2>{lensPlural(sourceLens)} <span>{sourceLens?.clusterCount ?? '—'}</span></h2>
+          </div>
+          {selectedGroups.length > 0 && <details className="selected-groups">
+            <summary>Selected groups ({selectedGroups.length})</summary>
+            <ul>{selectedGroups.map(({ lens, cluster, indices }) => (
+              <li key={`${lens.id}/${cluster.id}`}>
+                <span>{cluster.label}<small>{lens.optionLabel}</small></span>
+                <button aria-label={`Remove ${cluster.label} from ${lens.optionLabel}`}
+                  onClick={() => toggleCluster(lens, cluster, indices)}>×</button>
+              </li>
+            ))}</ul>
+          </details>}
           <button
             className={`cluster-row all-clusters ${paperSelection === null ? 'active' : ''}`}
             onClick={clearFocus}
@@ -2159,17 +2097,18 @@ export default function Atlas() {
             <span className="cluster-swatch constellation-swatch" />
             <span><strong>All papers</strong></span>
           </button>
-          <div className="cluster-list">
+          <div className="cluster-list" role="group" aria-label={sourceLens ? `${lensPlural(sourceLens)} from ${sourceLens.optionLabel}` : 'Groups'}>
             {sortedClusters.map((cluster) => (
                 <button
                   key={cluster.id}
-                  className={`cluster-row ${activeClusterSet.has(cluster.id) ? 'active' : ''}`}
-                  onClick={() => toggleCluster(cluster.id)}
-                  aria-pressed={activeClusterSet.has(cluster.id)}
+                  className={`cluster-row ${checkedClusters.has(cluster.id) ? 'active' : ''}`}
+                  disabled={!sourceLabels}
+                  onClick={() => toggleSourceCluster(cluster)}
+                  aria-pressed={checkedClusters.has(cluster.id)}
                   title={`${cluster.label} — ${formatNumber(cluster.count)} papers`}
                 >
-                  <span className="cluster-swatch" style={{ background: clusterColor(cluster.id, clusterById) }} />
-                  <span><strong>{cluster.label}</strong></span><span aria-hidden="true">{activeClusterSet.has(cluster.id) ? '✓' : '+'}</span>
+                  <span className="cluster-swatch" style={{ background: sourceIsMap ? clusterColor(cluster.id, clusterById) : 'var(--muted)' }} />
+                  <span><strong>{cluster.label}</strong></span><span aria-hidden="true">{checkedClusters.has(cluster.id) ? '✓' : '+'}</span>
                 </button>
               ))}
           </div>
@@ -2177,10 +2116,10 @@ export default function Atlas() {
             <label className="noise-toggle">
               <input type="checkbox" checked={showNoise} onChange={(event) => setShowNoise(event.target.checked)} />
               <span />
-              {activeLens.algorithm === 'metadata' ? 'Show papers without metadata' : 'Show unclustered papers'}
+              {activeLens.algorithm === 'metadata' ? 'Show papers without metadata on map' : 'Show unclustered papers on map'}
             </label>
           ) : (
-            <p className="assignment-note">All papers are assigned in this lens.</p>
+            <p className="assignment-note">All papers are assigned in the map lens.</p>
           )}
         </aside>
 
@@ -2310,8 +2249,8 @@ export default function Atlas() {
 
           {paperSelection && !nearestActive && (
             <div className="selection-status" aria-live="polite">
-              <span><strong>{formatNumber(paperSelection.indices.size)}</strong> papers selected · {paperSelection.sourceClusterIds.length} {paperSelection.sourceClusterIds.length === 1 ? 'group' : 'groups'}</span>
-              <small>from {lensCatalog?.lenses.find((lens) => lens.id === paperSelection.sourceLensId)?.name}</small>
+              <span><strong>{formatNumber(paperSelection.size)}</strong> papers selected · {selectedGroups.length} {selectedGroups.length === 1 ? 'group' : 'groups'}</span>
+              <small>from {sourceCount === 1 ? selectedGroups[0].lens.name : `${sourceCount} lenses`}</small>
               <button onClick={clearFocus} aria-label="Deselect">×</button>
             </div>
           )}
@@ -2364,7 +2303,7 @@ export default function Atlas() {
             >−</button>
             <button className="reset-control" onClick={() => frameClusters([])}>Reset view</button><button onClick={clearFocus} disabled={!paperSelection && selectedIndex === null && !nearestActive}>Deselect</button>
           </div>
-          <button className={`mobile-inspector-button ${otherSource && !showInspector ? 'cross-lens-details' : ''}`}
+          <button className={`mobile-inspector-button ${paperSelection && !showInspector ? 'cross-lens-details' : ''}`}
             onClick={() => { setRightSidebarCollapsed(false); setShowInspector(true); }}>Details</button>
         </div>
 
@@ -2487,13 +2426,13 @@ export default function Atlas() {
                 )}
                 <button className="secondary-link" onClick={closeSelectedPaper}>Back</button>
               </article>
-            ) : paperSelection && paperSelection.sourceLensId !== activeLensId ? (
+            ) : paperSelection && hasOtherGroups ? (
               <article className="cluster-detail retained-selection-detail">
-                <p className="eyebrow">Retained paper selection</p>
-                <h3>{paperSelection.label}</h3>
+                <p className="eyebrow">Selected groups</p>
+                <h3>{selectedGroups.length === 1 ? selectedGroups[0].cluster.label : `${selectedGroups.length} groups selected`}</h3>
                 <p>
-                  <strong>{formatNumber(paperSelection.indices.size)}</strong> papers selected in{' '}
-                  {lensCatalog?.lenses.find((lens) => lens.id === paperSelection.sourceLensId)?.name}.
+                  <strong>{formatNumber(paperSelection.size)}</strong> papers selected from{' '}
+                  {sourceCount === 1 ? selectedGroups[0].lens.optionLabel : `${sourceCount} lenses`}.
                 </p>
                 <section>
                   <p className="eyebrow">Assignments in this lens</p>
@@ -2503,7 +2442,7 @@ export default function Atlas() {
                         <i style={{ background: clusterColor(item.id, clusterById) }} />
                         <span>{item.label}</span>
                         <b
-                          style={{ width: `${Math.max(2, item.count / paperSelection.indices.size * 100)}%` }}
+                          style={{ width: `${Math.max(2, item.count / paperSelection.size * 100)}%` }}
                           aria-hidden="true"
                         />
                         <small>{formatNumber(item.count)}</small>
@@ -2541,7 +2480,7 @@ export default function Atlas() {
                     if (!cluster) return null;
                     return (
                       <li key={clusterId}>
-                        <button onClick={() => toggleCluster(clusterId)}>
+                        <button onClick={() => activeLens && toggleCluster(activeLens, cluster, pointGroups.get(clusterId) ?? [])}>
                           <i style={{ background: clusterColor(clusterId, clusterById) }} />
                           <span>{cluster.label}</span>
                           <small>{formatNumber(cluster.count)}</small>
@@ -2576,12 +2515,15 @@ export default function Atlas() {
                 )}
               </article>
             )}
-            {selectedIndex === null && paperSelection && paperSelection.sourceClusterIds.map(clusterId => {
-              const sourceLens = lensCatalog?.lenses.find(l=>l.id===paperSelection.sourceLensId);
-              const ranked = representativeData?.lenses[paperSelection.sourceLensId]?.[clusterId];
-              const indices = ranked?.map(([index])=>index) ?? paperSelection.samples[clusterId];
-              return <section key={clusterId} className="characteristic-papers">
-                <div className="characteristic-heading"><p className="eyebrow">{sourceLens?.clusters.find(c=>c.id===clusterId)?.label ?? 'Selected group'}</p><span>{ranked?'Characteristic papers · closest to the SPECTER centroid':'Sample papers'}</span></div>
+            {selectedIndex === null && selectedGroups.map(group => {
+              const { lens, cluster } = group;
+              const ranked = representativeData?.lenses[lens.id]?.[cluster.id];
+              const indices = ranked?.map(([index]) => index) ?? group.indices.slice(0, 10);
+              return <section key={`${lens.id}/${cluster.id}`} className="characteristic-papers">
+                <div className="characteristic-heading"><p className="eyebrow">{cluster.label}</p>
+                  {sourceCount > 1 && <small>{lens.optionLabel}</small>}
+                  <span>{ranked ? 'Characteristic papers · closest to the SPECTER centroid' : 'Sample papers'}</span>
+                </div>
                 <ol>{indices.map(index=><li key={index}><button onClick={()=>focusPoint(index)}><strong>{searchData?.[index]?.[0] ?? 'Paper '+(index+1)}</strong>{searchData?.[index]?.[1] && <span>{searchData[index][1]}</span>}</button></li>)}</ol>
               </section>;
             })}

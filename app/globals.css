@@ -128,14 +128,16 @@ button { color: inherit; }
 .lens-message { margin: 8px 0 0; color: var(--muted); font-size: 12.5px; }
 .lens-error { color: #f0a2a2; }
 
-.cluster-panel:has(.cross-lens-picker), .cluster-panel:has(.cross-lens-selection) { overflow-y: auto; }
-.panel-heading .cross-lens-toggle { margin-left: 8px; padding: 5px 2px; border: 0; background: transparent; color: var(--muted); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
-.cross-lens-picker { display: grid; gap: 8px; }
-.cross-lens-picker label { display: block; margin-bottom: 4px; color: var(--muted); font-size: 13px; }
-.cross-lens-picker select { min-width: 0; }
-.cross-lens-selection { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 8px; padding: 6px 8px; border-left: 2px solid var(--muted); background: var(--control); font-size: 14px; }
-.cross-lens-selection small { display: block; color: var(--muted); }
-.cross-lens-selection button { flex: none; min-width: 36px; min-height: 36px; border: 0; color: var(--ink); background: transparent; font-size: 20px; cursor: pointer; }
+.cluster-panel { overflow-y: auto; }
+.cluster-panel .lens-controls:has(#lens-select) { border-bottom: 0; margin-bottom: 0; padding-bottom: 8px; }
+.group-source label { display: block; margin-bottom: 6px; color: var(--muted); font-size: 14px; }
+.selected-groups { margin: 0 4px 8px; color: var(--muted); font-size: 14px; }
+.selected-groups summary { cursor: pointer; }
+.selected-groups ul { max-height: min(23vh, 220px); overflow-y: auto; padding: 0; margin: 6px 0; }
+.selected-groups li { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px; border-top: 1px solid var(--line); color: var(--ink); }
+.selected-groups small { display: block; color: var(--muted); }
+.selected-groups button { flex: none; min-width: 36px; min-height: 36px; border: 0; color: var(--ink); background: transparent; font-size: 20px; cursor: pointer; }
+.cluster-panel .cluster-list { min-height: 72px; }
 .map-shell .cross-lens-details { display: block; position: absolute; bottom: 16px; right: 16px; z-index: 6; padding: 8px 12px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); cursor: pointer; }
 
 .panel-heading { min-height: 34px; display: flex; align-items: flex-start; justify-content: space-between; padding: 0 5px 9px; }
